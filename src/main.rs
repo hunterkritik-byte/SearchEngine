@@ -242,14 +242,19 @@ fn canonicalize_url(raw: &str) -> std::result::Result<Url, String> {
 }
 
 fn validate_seed_url(url: &Url) -> std::result::Result<(), String> {
-    let host = url.host_str().ok_or("URL must contain a host")?;
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
-        return Err("local hosts are not crawlable".into());
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_non_public_ip(ip) {
+    match url.host().ok_or("URL must contain a host")? {
+        url::Host::Domain(host) => {
+            if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+                return Err("local hosts are not crawlable".into());
+            }
+        }
+        url::Host::Ipv4(ip) if is_non_public_ip(IpAddr::V4(ip)) => {
             return Err("non-public IP addresses are not crawlable".into());
         }
+        url::Host::Ipv6(ip) if is_non_public_ip(IpAddr::V6(ip)) => {
+            return Err("non-public IP addresses are not crawlable".into());
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -293,33 +298,48 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 async fn build_pinned_client(url: &Url) -> std::result::Result<Client, String> {
-    let host = url.host_str().ok_or("URL must contain a host")?;
+    let host = url.host().ok_or("URL must contain a host")?;
     let port = url.port_or_known_default().ok_or("URL has no known port")?;
-    let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| "DNS resolution failed".to_string())?
-            .collect::<Vec<_>>()
+    let (host_name, addresses, is_domain) = match host {
+        url::Host::Domain(domain) => {
+            let addresses = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|_| "DNS resolution failed".to_string())?
+                .collect::<Vec<_>>();
+            (domain.to_owned(), addresses, true)
+        }
+        url::Host::Ipv4(ip) => (
+            ip.to_string(),
+            vec![SocketAddr::new(IpAddr::V4(ip), port)],
+            false,
+        ),
+        url::Host::Ipv6(ip) => (
+            ip.to_string(),
+            vec![SocketAddr::new(IpAddr::V6(ip), port)],
+            false,
+        ),
     };
-    if addresses.is_empty()
-        || addresses
-            .iter()
-            .any(|address| is_non_public_ip(address.ip()))
-    {
-        return Err("DNS resolved to an empty or non-public address set".into());
-    }
+    validate_dns_addresses(&addresses)?;
     let mut unique = addresses;
     unique.sort_unstable();
     unique.dedup();
-    Client::builder()
+    let mut builder = Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &unique)
+        .redirect(reqwest::redirect::Policy::none());
+    if is_domain {
+        builder = builder.resolve_to_addrs(&host_name, &unique);
+    }
+    builder
         .build()
         .map_err(|_| "could not construct DNS-pinned HTTP client".to_string())
+}
+
+fn validate_dns_addresses(addresses: &[SocketAddr]) -> std::result::Result<(), String> {
+    if addresses.is_empty() || addresses.iter().any(|address| is_non_public_ip(address.ip())) {
+        return Err("DNS resolved to an empty or non-public address set".into());
+    }
+    Ok(())
 }
 
 async fn crawl_origin_with_client(
@@ -664,6 +684,17 @@ mod tests {
     fn canonicalization_preserves_query_semantics() {
         let url = canonicalize_url("https://example.com/search?b=2&a=1#top").unwrap();
         assert_eq!(url.as_str(), "https://example.com/search?b=2&a=1");
+    }
+
+    #[test]
+    fn rejects_mixed_public_and_private_dns_answers() {
+        let addresses = [
+            "8.8.8.8:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        ];
+        assert!(validate_dns_addresses(&addresses).is_err());
+        assert!(validate_dns_addresses(&[]).is_err());
+        assert!(validate_dns_addresses(&["8.8.8.8:443".parse().unwrap()]).is_ok());
     }
 
     #[test]
