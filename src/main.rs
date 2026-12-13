@@ -201,7 +201,9 @@ async fn crawl(
 ) -> Result<Json<CrawlResponse>, ApiError> {
     let seed = canonicalize_url(&request.seed_url).map_err(ApiError::bad_request)?;
     validate_seed_url(&seed).map_err(ApiError::bad_request)?;
-    let client = build_pinned_client(&seed).await.map_err(ApiError::bad_request)?;
+    let client = build_pinned_client(&seed)
+        .await
+        .map_err(ApiError::bad_request)?;
     let max_pages = request
         .max_pages
         .unwrap_or(DEFAULT_MAX_PAGES)
@@ -229,7 +231,8 @@ fn canonicalize_url(raw: &str) -> std::result::Result<Url, String> {
     if let Some(host) = url.host_str() {
         if !host.starts_with('[') {
             let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-            url.set_host(Some(&normalized)).map_err(|_| "invalid URL host".to_string())?;
+            url.set_host(Some(&normalized))
+                .map_err(|_| "invalid URL host".to_string())?;
         }
     }
     // Url normalizes IDNs, host casing, dot segments and default ports. Fragments
@@ -282,7 +285,9 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 || ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
-                || ip.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -298,7 +303,11 @@ async fn build_pinned_client(url: &Url) -> std::result::Result<Client, String> {
             .map_err(|_| "DNS resolution failed".to_string())?
             .collect::<Vec<_>>()
     };
-    if addresses.is_empty() || addresses.iter().any(|address| is_non_public_ip(address.ip())) {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| is_non_public_ip(address.ip()))
+    {
         return Err("DNS resolved to an empty or non-public address set".into());
     }
     let mut unique = addresses;
@@ -472,7 +481,9 @@ fn extract_page(page_url: &Url, html: &str) -> ExtractedPage {
     let mut links = Vec::new();
     for node in document.select(&link_selector) {
         if let Some(href) = node.value().attr("href") {
-            if let Ok(link) = page_url.join(href).and_then(|joined| canonicalize_url(joined.as_str()).map_err(|_| url::ParseError::InvalidUrl)) {
+            if let Ok(link) = page_url.join(href).and_then(|joined| {
+                canonicalize_url(joined.as_str()).map_err(|_| url::ParseError::InvalidUrl)
+            }) {
                 if matches!(link.scheme(), "http" | "https")
                     && link.username().is_empty()
                     && link.password().is_none()
@@ -632,9 +643,15 @@ mod tests {
 
     #[test]
     fn rejects_non_public_seed_hosts() {
-        assert!(canonicalize_url("http://localhost/admin").and_then(|u| validate_seed_url(&u).map(|_| u)).is_err());
-        assert!(canonicalize_url("http://127.0.0.1/").and_then(|u| validate_seed_url(&u).map(|_| u)).is_err());
-        assert!(canonicalize_url("https://example.com/").and_then(|u| validate_seed_url(&u).map(|_| u)).is_ok());
+        assert!(canonicalize_url("http://localhost/admin")
+            .and_then(|u| validate_seed_url(&u).map(|_| u))
+            .is_err());
+        assert!(canonicalize_url("http://127.0.0.1/")
+            .and_then(|u| validate_seed_url(&u).map(|_| u))
+            .is_err());
+        assert!(canonicalize_url("https://example.com/")
+            .and_then(|u| validate_seed_url(&u).map(|_| u))
+            .is_ok());
     }
 
     #[test]
@@ -651,8 +668,20 @@ mod tests {
 
     #[test]
     fn rejects_reserved_and_special_use_ip_ranges() {
-        for ip in ["224.0.0.1", "192.0.2.1", "198.51.100.2", "203.0.113.3", "240.0.0.1", "100.64.0.1", "2001:db8::1", "ff02::1"] {
-            assert!(is_non_public_ip(ip.parse().unwrap()), "expected {ip} to be rejected");
+        for ip in [
+            "224.0.0.1",
+            "192.0.2.1",
+            "198.51.100.2",
+            "203.0.113.3",
+            "240.0.0.1",
+            "100.64.0.1",
+            "2001:db8::1",
+            "ff02::1",
+        ] {
+            assert!(
+                is_non_public_ip(ip.parse().unwrap()),
+                "expected {ip} to be rejected"
+            );
         }
         assert!(!is_non_public_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
@@ -673,7 +702,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
 
-        let path = std::env::temp_dir().join(format!("search-engine-fixture-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let path = std::env::temp_dir().join(format!(
+            "search-engine-fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let state = build_state(&path).unwrap();
         let client = Client::builder()
             .user_agent(USER_AGENT)
@@ -682,13 +715,21 @@ mod tests {
             .build()
             .unwrap();
         let seed = Url::parse(&format!("http://{address}/")).unwrap();
-        let result = crawl_origin_with_client(&state, &client, seed, 1).await.unwrap();
+        let result = crawl_origin_with_client(&state, &client, seed, 1)
+            .await
+            .unwrap();
         assert_eq!(result.0, 1);
 
         let response = search(
             State(Arc::new(state)),
-            Query(SearchRequest { q: "fixturetoken".into(), limit: Some(5) }),
-        ).await.unwrap().0;
+            Query(SearchRequest {
+                q: "fixturetoken".into(),
+                limit: Some(5),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(response.total_returned, 1);
         assert_eq!(response.results[0].title, "Fixture Search");
 
