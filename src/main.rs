@@ -336,7 +336,11 @@ async fn build_pinned_client(url: &Url) -> std::result::Result<Client, String> {
 }
 
 fn validate_dns_addresses(addresses: &[SocketAddr]) -> std::result::Result<(), String> {
-    if addresses.is_empty() || addresses.iter().any(|address| is_non_public_ip(address.ip())) {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| is_non_public_ip(address.ip()))
+    {
         return Err("DNS resolved to an empty or non-public address set".into());
     }
     Ok(())
