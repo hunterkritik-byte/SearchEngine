@@ -13,7 +13,7 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -40,7 +40,6 @@ struct AppState {
     reader: IndexReader,
     writer: Arc<Mutex<IndexWriter>>,
     fields: Fields,
-    client: Client,
 }
 
 #[derive(Clone, Copy)]
@@ -130,18 +129,11 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
     let index = Index::open_or_create(directory, schema)?;
     let writer = index.writer(50_000_000)?;
     let reader = index.reader()?;
-    let client = Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
     Ok(AppState {
         index,
         reader,
         writer: Arc::new(Mutex::new(writer)),
         fields,
-        client,
     })
 }
 
@@ -207,12 +199,16 @@ async fn crawl(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CrawlRequest>,
 ) -> Result<Json<CrawlResponse>, ApiError> {
-    let seed = validate_seed(&request.seed_url).map_err(ApiError::bad_request)?;
+    let seed = canonicalize_url(&request.seed_url).map_err(ApiError::bad_request)?;
+    validate_seed_url(&seed).map_err(ApiError::bad_request)?;
+    let client = build_pinned_client(&seed)
+        .await
+        .map_err(ApiError::bad_request)?;
     let max_pages = request
         .max_pages
         .unwrap_or(DEFAULT_MAX_PAGES)
         .clamp(1, HARD_MAX_PAGES);
-    let (indexed, skipped) = crawl_origin(&state, seed.clone(), max_pages)
+    let (indexed, skipped) = crawl_origin_with_client(&state, &client, seed.clone(), max_pages)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(CrawlResponse {
@@ -224,46 +220,76 @@ async fn crawl(
     }))
 }
 
-fn validate_seed(raw: &str) -> std::result::Result<Url, String> {
-    let url = Url::parse(raw).map_err(|_| "seed_url must be an absolute URL".to_string())?;
+fn canonicalize_url(raw: &str) -> std::result::Result<Url, String> {
+    let mut url = Url::parse(raw).map_err(|_| "URL must be absolute".to_string())?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("only http and https URLs are supported".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("URLs containing credentials are not accepted".into());
     }
-    let host = url.host_str().ok_or("URL must contain a host")?;
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
-        return Err("local hosts are not crawlable".into());
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_non_public_ip(ip) {
-            return Err("non-public IP addresses are not crawlable".into());
+    if let Some(host) = url.host_str() {
+        if !host.starts_with('[') {
+            let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+            url.set_host(Some(&normalized))
+                .map_err(|_| "invalid URL host".to_string())?;
         }
     }
+    // Url normalizes IDNs, host casing, dot segments and default ports. Fragments
+    // are client-side identifiers and must not create duplicate crawl documents.
+    url.set_fragment(None);
     Ok(url)
+}
+
+fn validate_seed_url(url: &Url) -> std::result::Result<(), String> {
+    match url.host().ok_or("URL must contain a host")? {
+        url::Host::Domain(host) => {
+            if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+                return Err("local hosts are not crawlable".into());
+            }
+        }
+        url::Host::Ipv4(ip) if is_non_public_ip(IpAddr::V4(ip)) => {
+            return Err("non-public IP addresses are not crawlable".into());
+        }
+        url::Host::Ipv6(ip) if is_non_public_ip(IpAddr::V6(ip)) => {
+            return Err("non-public IP addresses are not crawlable".into());
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
+            let o = ip.octets();
             ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
                 || ip.is_broadcast()
                 || ip.is_unspecified()
-                || ip.octets()[0] == 0
-                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
-                || (ip.octets()[0] == 198 && (ip.octets()[1] == 18 || ip.octets()[1] == 19))
+                || ip.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         }
         IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            let is_unique_local = segments[0] & 0xfe00 == 0xfc00;
-            let is_unicast_link_local = segments[0] & 0xffc0 == 0xfe80;
-            ip.is_loopback()
+            let s = ip.segments();
+            let global_unicast = s[0] & 0xe000 == 0x2000;
+            let documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+            let teredo = s[0] == 0x2001 && s[1] == 0;
+            !global_unicast
+                || documentation
+                || teredo
+                || ip.is_loopback()
                 || ip.is_unspecified()
-                || is_unique_local
-                || is_unicast_link_local
+                || ip.is_multicast()
                 || ip
                     .to_ipv4_mapped()
                     .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
@@ -271,10 +297,64 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(usize, usize)> {
+async fn build_pinned_client(url: &Url) -> std::result::Result<Client, String> {
+    let host = url.host().ok_or("URL must contain a host")?;
+    let port = url.port_or_known_default().ok_or("URL has no known port")?;
+    let (host_name, addresses, is_domain) = match host {
+        url::Host::Domain(domain) => {
+            let addresses = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|_| "DNS resolution failed".to_string())?
+                .collect::<Vec<_>>();
+            (domain.to_owned(), addresses, true)
+        }
+        url::Host::Ipv4(ip) => (
+            ip.to_string(),
+            vec![SocketAddr::new(IpAddr::V4(ip), port)],
+            false,
+        ),
+        url::Host::Ipv6(ip) => (
+            ip.to_string(),
+            vec![SocketAddr::new(IpAddr::V6(ip), port)],
+            false,
+        ),
+    };
+    validate_dns_addresses(&addresses)?;
+    let mut unique = addresses;
+    unique.sort_unstable();
+    unique.dedup();
+    let mut builder = Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_domain {
+        builder = builder.resolve_to_addrs(&host_name, &unique);
+    }
+    builder
+        .build()
+        .map_err(|_| "could not construct DNS-pinned HTTP client".to_string())
+}
+
+fn validate_dns_addresses(addresses: &[SocketAddr]) -> std::result::Result<(), String> {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| is_non_public_ip(address.ip()))
+    {
+        return Err("DNS resolved to an empty or non-public address set".into());
+    }
+    Ok(())
+}
+
+async fn crawl_origin_with_client(
+    state: &AppState,
+    client: &Client,
+    seed: Url,
+    max_pages: usize,
+) -> Result<(usize, usize)> {
     let origin = seed.origin().ascii_serialization();
     let robots_url = seed.join("/robots.txt")?;
-    let robots_body = match state.client.get(robots_url).send().await {
+    let robots_body = match client.get(robots_url).send().await {
         Ok(response) if response.status().is_success() => response.text().await.unwrap_or_default(),
         Ok(_) => String::new(),
         Err(error) => {
@@ -299,7 +379,7 @@ async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(
             sleep(Duration::from_secs(1)).await;
         }
 
-        let response = match state.client.get(url.clone()).send().await {
+        let response = match client.get(url.clone()).send().await {
             Ok(response) if response.status().is_success() => response,
             Ok(response) => {
                 warn!(url = %url, status = %response.status(), "page fetch failed");
@@ -425,13 +505,14 @@ fn extract_page(page_url: &Url, html: &str) -> ExtractedPage {
     let mut links = Vec::new();
     for node in document.select(&link_selector) {
         if let Some(href) = node.value().attr("href") {
-            if let Ok(mut link) = page_url.join(href) {
-                link.set_fragment(None);
-                if matches!(link.scheme(), "http" | "https")
-                    && link.username().is_empty()
-                    && link.password().is_none()
-                {
-                    links.push(link);
+            if let Ok(joined) = page_url.join(href) {
+                if let Ok(link) = canonicalize_url(joined.as_str()) {
+                    if matches!(link.scheme(), "http" | "https")
+                        && link.username().is_empty()
+                        && link.password().is_none()
+                    {
+                        links.push(link);
+                    }
                 }
             }
         }
@@ -585,10 +666,110 @@ mod tests {
     }
 
     #[test]
-    fn rejects_local_seed_hosts() {
-        assert!(validate_seed("http://localhost/admin").is_err());
-        assert!(validate_seed("http://127.0.0.1/").is_err());
-        assert!(validate_seed("https://example.com/").is_ok());
+    fn rejects_non_public_seed_hosts() {
+        assert!(canonicalize_url("http://localhost/admin")
+            .and_then(|u| validate_seed_url(&u).map(|_| u))
+            .is_err());
+        assert!(canonicalize_url("http://127.0.0.1/")
+            .and_then(|u| validate_seed_url(&u).map(|_| u))
+            .is_err());
+        assert!(canonicalize_url("https://example.com/")
+            .and_then(|u| validate_seed_url(&u).map(|_| u))
+            .is_ok());
+    }
+
+    #[test]
+    fn canonicalization_removes_fragments_and_normalizes_host_and_default_port() {
+        let url = canonicalize_url("HTTP://ExAmPlE.COM:80/a/../b#section").unwrap();
+        assert_eq!(url.as_str(), "http://example.com/b");
+    }
+
+    #[test]
+    fn canonicalization_preserves_query_semantics() {
+        let url = canonicalize_url("https://example.com/search?b=2&a=1#top").unwrap();
+        assert_eq!(url.as_str(), "https://example.com/search?b=2&a=1");
+    }
+
+    #[test]
+    fn rejects_mixed_public_and_private_dns_answers() {
+        let addresses = [
+            "8.8.8.8:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        ];
+        assert!(validate_dns_addresses(&addresses).is_err());
+        assert!(validate_dns_addresses(&[]).is_err());
+        assert!(validate_dns_addresses(&["8.8.8.8:443".parse().unwrap()]).is_ok());
+    }
+
+    #[test]
+    fn rejects_reserved_and_special_use_ip_ranges() {
+        for ip in [
+            "224.0.0.1",
+            "192.0.2.1",
+            "198.51.100.2",
+            "203.0.113.3",
+            "240.0.0.1",
+            "100.64.0.1",
+            "2001:db8::1",
+            "ff02::1",
+        ] {
+            assert!(
+                is_non_public_ip(ip.parse().unwrap()),
+                "expected {ip} to be rejected"
+            );
+        }
+        assert!(!is_non_public_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn fixture_server_crawl_indexes_searchable_content() {
+        use axum::{routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let fixture = Router::new()
+            .route("/robots.txt", get(|| async { "User-agent: *\\nAllow: /" }))
+            .route("/", get(|| async {
+                axum::response::Html("<html><head><title>Fixture Search</title></head><body>fixturetoken crawlerintegration</body></html>")
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+
+        let path = std::env::temp_dir().join(format!(
+            "search-engine-fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let state = build_state(&path).unwrap();
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let seed = Url::parse(&format!("http://{address}/")).unwrap();
+        let result = crawl_origin_with_client(&state, &client, seed, 1)
+            .await
+            .unwrap();
+        assert_eq!(result.0, 1);
+
+        let response = search(
+            State(Arc::new(state)),
+            Query(SearchRequest {
+                q: "fixturetoken".into(),
+                limit: Some(5),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(response.total_returned, 1);
+        assert_eq!(response.results[0].title, "Fixture Search");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
