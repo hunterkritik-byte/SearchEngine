@@ -7,8 +7,8 @@ use axum::{
     Json, Router,
 };
 use futures_util::StreamExt;
-use reqwest::{header, Client};
 use regex::Regex;
+use reqwest::{header, Client};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,7 +19,9 @@ use std::{
     time::Duration,
 };
 use tantivy::{
-    collector::TopDocs, doc, query::QueryParser,
+    collector::TopDocs,
+    doc,
+    query::QueryParser,
     schema::{Field, Schema, STORED, STRING, TEXT},
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
 };
@@ -42,10 +44,18 @@ struct AppState {
 }
 
 #[derive(Clone, Copy)]
-struct Fields { url: Field, title: Field, description: Field, body: Field }
+struct Fields {
+    url: Field,
+    title: Field,
+    description: Field,
+    body: Field,
+}
 
 #[derive(Deserialize)]
-struct CrawlRequest { seed_url: String, max_pages: Option<usize> }
+struct CrawlRequest {
+    seed_url: String,
+    max_pages: Option<usize>,
+}
 
 #[derive(Serialize)]
 struct CrawlResponse {
@@ -56,7 +66,10 @@ struct CrawlResponse {
 }
 
 #[derive(Deserialize)]
-struct SearchRequest { q: String, limit: Option<usize> }
+struct SearchRequest {
+    q: String,
+    limit: Option<usize>,
+}
 
 #[derive(Serialize)]
 struct SearchResponse {
@@ -74,13 +87,18 @@ struct SearchResult {
 }
 
 #[derive(Serialize)]
-struct HealthResponse { status: &'static str, service: &'static str }
+struct HealthResponse {
+    status: &'static str,
+    service: &'static str,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "search_engine=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "search_engine=info".into()),
+        )
         .init();
 
     let state = Arc::new(build_state("./data/index")?);
@@ -119,12 +137,19 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
         .build()?;
 
     Ok(AppState {
-        index, reader, writer: Arc::new(Mutex::new(writer)), fields, client,
+        index,
+        reader,
+        writer: Arc::new(Mutex::new(writer)),
+        fields,
+        client,
     })
 }
 
 async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok", service: "search-engine" })
+    Json(HealthResponse {
+        status: "ok",
+        service: "search-engine",
+    })
 }
 
 async fn search(
@@ -140,11 +165,17 @@ async fn search(
     let searcher = state.reader.searcher();
     let parser = QueryParser::for_index(
         &state.index,
-        vec![state.fields.title, state.fields.description, state.fields.body],
+        vec![
+            state.fields.title,
+            state.fields.description,
+            state.fields.body,
+        ],
     );
-    let parsed = parser.parse_query(query_text)
+    let parsed = parser
+        .parse_query(query_text)
         .map_err(|_| ApiError::bad_request("query could not be parsed"))?;
-    let hits = searcher.search(&parsed, &TopDocs::with_limit(limit))
+    let hits = searcher
+        .search(&parsed, &TopDocs::with_limit(limit))
         .map_err(ApiError::internal)?;
 
     let mut results = Vec::with_capacity(hits.len());
@@ -165,7 +196,8 @@ async fn search(
 }
 
 fn stored_text(document: &TantivyDocument, field: Field) -> String {
-    document.get_first(field)
+    document
+        .get_first(field)
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_owned()
@@ -176,14 +208,19 @@ async fn crawl(
     Json(request): Json<CrawlRequest>,
 ) -> Result<Json<CrawlResponse>, ApiError> {
     let seed = validate_seed(&request.seed_url).map_err(ApiError::bad_request)?;
-    let max_pages = request.max_pages.unwrap_or(DEFAULT_MAX_PAGES).clamp(1, HARD_MAX_PAGES);
+    let max_pages = request
+        .max_pages
+        .unwrap_or(DEFAULT_MAX_PAGES)
+        .clamp(1, HARD_MAX_PAGES);
     let (indexed, skipped) = crawl_origin(&state, seed.clone(), max_pages)
-        .await.map_err(ApiError::internal)?;
+        .await
+        .map_err(ApiError::internal)?;
     Ok(Json(CrawlResponse {
         seed_url: seed.to_string(),
         indexed,
         skipped,
-        message: "Crawl finished. Same-origin HTML pages permitted by robots.txt were considered.".into(),
+        message: "Crawl finished. Same-origin HTML pages permitted by robots.txt were considered."
+            .into(),
     }))
 }
 
@@ -210,14 +247,24 @@ fn validate_seed(raw: &str) -> std::result::Result<Url, String> {
 fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local()
-                || ip.is_broadcast() || ip.is_unspecified() || ip.octets()[0] == 0
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_unspecified()
+                || ip.octets()[0] == 0
                 || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
                 || (ip.octets()[0] == 198 && (ip.octets()[1] == 18 || ip.octets()[1] == 19))
         }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified()
-            || ip.is_unique_local() || ip.is_unicast_link_local()
-            || ip.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4))),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+        }
     }
 }
 
@@ -266,7 +313,9 @@ async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(
             skipped += 1;
             continue;
         }
-        let is_html = response.headers().get(header::CONTENT_TYPE)
+        let is_html = response
+            .headers()
+            .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
         if !is_html {
@@ -285,7 +334,9 @@ async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(
         let page = extract_page(&url, &html);
         for link in page.links {
             if link.origin().ascii_serialization() == origin
-                && !visited.contains(link.as_str()) && robots.allows(link.path()) {
+                && !visited.contains(link.as_str())
+                && robots.allows(link.path())
+            {
                 queue.push_back(link);
             }
         }
@@ -294,7 +345,10 @@ async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(
             continue;
         }
         {
-            let mut writer = state.writer.lock().map_err(|_| anyhow!("index writer lock poisoned"))?;
+            let mut writer = state
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("index writer lock poisoned"))?;
             writer.delete_term(Term::from_field_text(state.fields.url, url.as_str()));
             writer.add_document(doc!(
                 state.fields.url => url.as_str(),
@@ -307,7 +361,11 @@ async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(
         info!(url = %url, indexed, "page indexed");
     }
 
-    state.writer.lock().map_err(|_| anyhow!("index writer lock poisoned"))?.commit()?;
+    state
+        .writer
+        .lock()
+        .map_err(|_| anyhow!("index writer lock poisoned"))?
+        .commit()?;
     state.reader.reload()?;
     Ok((indexed, skipped))
 }
@@ -325,38 +383,67 @@ async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-struct ExtractedPage { title: String, description: String, body: String, links: Vec<Url> }
+struct ExtractedPage {
+    title: String,
+    description: String,
+    body: String,
+    links: Vec<Url>,
+}
 
 fn extract_page(page_url: &Url, html: &str) -> ExtractedPage {
     let document = Html::parse_document(html);
     let title_selector = Selector::parse("title").expect("static selector");
-    let description_selector = Selector::parse(r#"meta[name="description"]"#).expect("static selector");
+    let description_selector =
+        Selector::parse(r#"meta[name="description"]"#).expect("static selector");
     let body_selector = Selector::parse("body").expect("static selector");
     let link_selector = Selector::parse("a[href]").expect("static selector");
-    let title = document.select(&title_selector).next()
+    let title = document
+        .select(&title_selector)
+        .next()
         .map(|node| node.text().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default().trim().to_owned();
-    let description = document.select(&description_selector).next()
-        .and_then(|node| node.value().attr("content")).unwrap_or_default().trim().to_owned();
-    let body = document.select(&body_selector).next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let description = document
+        .select(&description_selector)
+        .next()
+        .and_then(|node| node.value().attr("content"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let body = document
+        .select(&body_selector)
+        .next()
         .map(|node| node.text().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut links = Vec::new();
     for node in document.select(&link_selector) {
         if let Some(href) = node.value().attr("href") {
             if let Ok(mut link) = page_url.join(href) {
                 link.set_fragment(None);
                 if matches!(link.scheme(), "http" | "https")
-                    && link.username().is_empty() && link.password().is_none() {
+                    && link.username().is_empty()
+                    && link.password().is_none()
+                {
                     links.push(link);
                 }
             }
         }
     }
-    ExtractedPage { title, description, body, links }
+    ExtractedPage {
+        title,
+        description,
+        body,
+        links,
+    }
 }
 
-struct RobotsRules { rules: Vec<(bool, String)> }
+struct RobotsRules {
+    rules: Vec<(bool, String)>,
+}
 
 impl RobotsRules {
     fn parse(content: &str, user_agent: &str) -> Self {
@@ -364,7 +451,9 @@ impl RobotsRules {
         let (mut agents, mut rules, mut saw_rule) = (Vec::new(), Vec::new(), false);
         for raw_line in content.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
-            let Some((key, value)) = line.split_once(':') else { continue };
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
             let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
             if key == "user-agent" {
                 if saw_rule {
@@ -376,27 +465,43 @@ impl RobotsRules {
                 agents.push(value.to_ascii_lowercase());
             } else if key == "allow" || key == "disallow" {
                 saw_rule = true;
-                if !value.is_empty() { rules.push((key == "allow", value.to_owned())); }
+                if !value.is_empty() {
+                    rules.push((key == "allow", value.to_owned()));
+                }
             }
         }
-        if !agents.is_empty() { groups.push((agents, rules)); }
-        let agent = user_agent.split('/').next().unwrap_or(user_agent).to_ascii_lowercase();
-        let specific = groups.iter()
+        if !agents.is_empty() {
+            groups.push((agents, rules));
+        }
+        let agent = user_agent
+            .split('/')
+            .next()
+            .unwrap_or(user_agent)
+            .to_ascii_lowercase();
+        let specific = groups
+            .iter()
             .filter(|(agents, _)| agents.iter().any(|a| a != "*" && agent.contains(a)))
-            .map(|(_, rules)| rules.clone()).collect::<Vec<_>>();
+            .map(|(_, rules)| rules.clone())
+            .collect::<Vec<_>>();
         let selected = if specific.is_empty() {
-            groups.iter().filter(|(agents, _)| agents.iter().any(|a| a == "*"))
-                .map(|(_, rules)| rules.clone()).collect::<Vec<_>>()
-        } else { specific };
-        Self { rules: selected.into_iter().flatten().collect() }
+            groups
+                .iter()
+                .filter(|(agents, _)| agents.iter().any(|a| a == "*"))
+                .map(|(_, rules)| rules.clone())
+                .collect::<Vec<_>>()
+        } else {
+            specific
+        };
+        Self {
+            rules: selected.into_iter().flatten().collect(),
+        }
     }
 
     fn allows(&self, path: &str) -> bool {
-        self.rules.iter()
+        self.rules
+            .iter()
             .filter(|(_, pattern)| robots_pattern_matches(path, pattern))
-            .max_by_key(|(allow, pattern)| {
-                (pattern.trim_end_matches(char::from(36)).len(), *allow)
-            })
+            .max_by_key(|(allow, pattern)| (pattern.trim_end_matches(char::from(36)).len(), *allow))
             .map(|(allow, _)| *allow)
             .unwrap_or(true)
     }
@@ -420,21 +525,34 @@ fn robots_pattern_matches(path: &str, pattern: &str) -> bool {
 }
 
 #[derive(Debug)]
-struct ApiError { status: StatusCode, message: String }
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
 
 impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, message: message.into() }
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
     }
     fn internal(error: impl std::fmt::Display) -> Self {
         error!(%error, "request failed");
-        Self { status: StatusCode::INTERNAL_SERVER_ERROR, message: "internal server error".into() }
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "internal server error".into(),
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
-        (self.status, Json(serde_json::json!({ "error": self.message }))).into_response()
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
     }
 }
 
@@ -455,10 +573,7 @@ mod tests {
 
     #[test]
     fn robots_supports_wildcards_and_end_anchors() {
-        let rules = RobotsRules::parse(
-            "User-agent: *\nDisallow: /private/*/draft$\n",
-            USER_AGENT,
-        );
+        let rules = RobotsRules::parse("User-agent: *\nDisallow: /private/*/draft$\n", USER_AGENT);
         assert!(!rules.allows("/private/team/draft"));
         assert!(rules.allows("/private/team/draft/revision"));
     }
