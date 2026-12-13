@@ -394,7 +394,29 @@ impl RobotsRules {
     fn allows(&self, path: &str) -> bool {
         self.rules.iter()
             .filter(|(_, pattern)| robots_pattern_matches(path, pattern))
-            .max_by_key(|(allow, pattern)| (pattern.trim_end_matches('
+            .max_by_key(|(allow, pattern)| {
+                (pattern.trim_end_matches(char::from(36)).len(), *allow)
+            })
+            .map(|(allow, _)| *allow)
+            .unwrap_or(true)
+    }
+}
+
+fn robots_pattern_matches(path: &str, pattern: &str) -> bool {
+    let end_marker = char::from(36).to_string();
+    let anchored_end = pattern.ends_with(&end_marker);
+    let body = pattern.strip_suffix(&end_marker).unwrap_or(pattern);
+    let mut expression = String::from("^");
+    for (index, part) in body.split('*').enumerate() {
+        if index > 0 {
+            expression.push_str(".*");
+        }
+        expression.push_str(&regex::escape(part));
+    }
+    if anchored_end {
+        expression.push('$');
+    }
+    Regex::new(&expression).is_ok_and(|matcher| matcher.is_match(path))
 }
 
 #[derive(Debug)]
