@@ -501,14 +501,14 @@ fn extract_page(page_url: &Url, html: &str) -> ExtractedPage {
     let mut links = Vec::new();
     for node in document.select(&link_selector) {
         if let Some(href) = node.value().attr("href") {
-            if let Ok(link) = page_url.join(href).and_then(|joined| {
-                canonicalize_url(joined.as_str()).map_err(|_| url::ParseError::InvalidUrl)
-            }) {
-                if matches!(link.scheme(), "http" | "https")
-                    && link.username().is_empty()
-                    && link.password().is_none()
-                {
-                    links.push(link);
+            if let Ok(joined) = page_url.join(href) {
+                if let Ok(link) = canonicalize_url(joined.as_str()) {
+                    if matches!(link.scheme(), "http" | "https")
+                        && link.username().is_empty()
+                        && link.password().is_none()
+                    {
+                        links.push(link);
+                    }
                 }
             }
         }
