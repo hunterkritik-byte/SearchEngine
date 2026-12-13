@@ -257,10 +257,13 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 || (ip.octets()[0] == 198 && (ip.octets()[1] == 18 || ip.octets()[1] == 19))
         }
         IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            let is_unique_local = segments[0] & 0xfe00 == 0xfc00;
+            let is_unicast_link_local = segments[0] & 0xffc0 == 0xfe80;
             ip.is_loopback()
                 || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
+                || is_unique_local
+                || is_unicast_link_local
                 || ip
                     .to_ipv4_mapped()
                     .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
@@ -441,13 +444,16 @@ fn extract_page(page_url: &Url, html: &str) -> ExtractedPage {
     }
 }
 
+type RobotsRule = (bool, String);
+type RobotsGroup = (Vec<String>, Vec<RobotsRule>);
+
 struct RobotsRules {
-    rules: Vec<(bool, String)>,
+    rules: Vec<RobotsRule>,
 }
 
 impl RobotsRules {
     fn parse(content: &str, user_agent: &str) -> Self {
-        let mut groups: Vec<(Vec<String>, Vec<(bool, String)>)> = Vec::new();
+        let mut groups: Vec<RobotsGroup> = Vec::new();
         let (mut agents, mut rules, mut saw_rule) = (Vec::new(), Vec::new(), false);
         for raw_line in content.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
