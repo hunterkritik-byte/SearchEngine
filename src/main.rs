@@ -22,7 +22,7 @@ use tantivy::{
     collector::TopDocs,
     doc,
     query::QueryParser,
-    schema::{Field, Schema, STORED, STRING, TEXT},
+    schema::{Field, Schema, Value, STORED, STRING, TEXT},
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
 };
 use tokio::time::sleep;
@@ -345,7 +345,7 @@ async fn crawl_origin(state: &AppState, seed: Url, max_pages: usize) -> Result<(
             continue;
         }
         {
-            let mut writer = state
+            let writer = state
                 .writer
                 .lock()
                 .map_err(|_| anyhow!("index writer lock poisoned"))?;
