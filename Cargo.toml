@@ -1,0 +1,27 @@
+[package]
+name = "search-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+description = "An independent web crawler and full-text search engine"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["json", "query"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+scraper = "0.20"
+serde = { version = "1", features = ["derive"] }
+tantivy = "0.22"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
