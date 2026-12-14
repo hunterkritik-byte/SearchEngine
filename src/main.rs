@@ -482,7 +482,9 @@ async fn crawl_origin_with_client(
     let (mut indexed, mut skipped, mut processed) = (0, 0, 0);
 
     while processed < max_pages {
-        if processed > 0 { sleep(Duration::from_secs(1)).await; }
+        if processed > 0 {
+            sleep(Duration::from_secs(1)).await;
+        }
         let Some(url_text) = state.frontier.claim_next(&origin)? else {
             break;
         };
@@ -511,19 +513,28 @@ async fn crawl_origin_with_client(
                 continue;
             }
             Ok(response) if response.status().is_success() => response,
-            Ok(response) if response.status() == StatusCode::NOT_FOUND || response.status() == StatusCode::GONE => {
+            Ok(response)
+                if response.status() == StatusCode::NOT_FOUND
+                    || response.status() == StatusCode::GONE =>
+            {
                 let reason = format!("HTTP {}", response.status());
                 remove_indexed_document(state, &url_text)?;
                 state.frontier.mark_gone(&url_text, &reason)?;
                 skipped += 1;
                 continue;
             }
-            Ok(response) if response.status().as_u16() == 429 || response.status().is_server_error() => {
-                let retry_after = response.headers().get(header::RETRY_AFTER)
+            Ok(response)
+                if response.status().as_u16() == 429 || response.status().is_server_error() =>
+            {
+                let retry_after = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok());
                 let reason = format!("HTTP {}", response.status());
-                state.frontier.mark_retryable_failure(&url_text, &reason, retry_after)?;
+                state
+                    .frontier
+                    .mark_retryable_failure(&url_text, &reason, retry_after)?;
                 skipped += 1;
                 continue;
             }
@@ -556,12 +567,22 @@ async fn crawl_origin_with_client(
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
         if !is_html {
             remove_indexed_document(state, &url_text)?;
-            state.frontier.mark_gone(&url_text, "response is no longer HTML")?;
+            state
+                .frontier
+                .mark_gone(&url_text, "response is no longer HTML")?;
             skipped += 1;
             continue;
         }
-        let etag = response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let last_modified = response.headers().get(header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let last_modified = response
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let bytes = match bounded_body(response).await {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -592,10 +613,15 @@ async fn crawl_origin_with_client(
         hasher.update([0]);
         hasher.update(page.body.as_bytes());
         let content_hash = format!("{:x}", hasher.finalize());
-        let changed = previous.as_ref().map_or(true, |metadata| metadata.content_hash != content_hash);
+        let changed = previous
+            .as_ref()
+            .map_or(true, |metadata| metadata.content_hash != content_hash);
         if changed {
             {
-                let writer = state.writer.lock().map_err(|_| anyhow!("index writer lock poisoned"))?;
+                let writer = state
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow!("index writer lock poisoned"))?;
                 writer.delete_term(Term::from_field_text(state.fields.url, url.as_str()));
                 writer.add_document(doc!(
                     state.fields.url => url.as_str(),
@@ -604,7 +630,11 @@ async fn crawl_origin_with_client(
                     state.fields.body => page.body
                 ))?;
             }
-            state.writer.lock().map_err(|_| anyhow!("index writer lock poisoned"))?.commit()?;
+            state
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("index writer lock poisoned"))?
+                .commit()?;
             state.reader.reload()?;
             indexed += 1;
         } else {
@@ -612,7 +642,13 @@ async fn crawl_origin_with_client(
             info!(url = %url, "page unchanged; refreshed crawl timestamp");
             continue;
         }
-        state.frontier.mark_indexed(&url_text, &origin, &content_hash, etag.as_deref(), last_modified.as_deref())?;
+        state.frontier.mark_indexed(
+            &url_text,
+            &origin,
+            &content_hash,
+            etag.as_deref(),
+            last_modified.as_deref(),
+        )?;
         info!(url = %url, indexed, "page indexed");
     }
 
@@ -621,10 +657,17 @@ async fn crawl_origin_with_client(
 
 fn remove_indexed_document(state: &AppState, url: &str) -> Result<()> {
     {
-        let writer = state.writer.lock().map_err(|_| anyhow!("index writer lock poisoned"))?;
+        let writer = state
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("index writer lock poisoned"))?;
         writer.delete_term(Term::from_field_text(state.fields.url, url));
     }
-    state.writer.lock().map_err(|_| anyhow!("index writer lock poisoned"))?.commit()?;
+    state
+        .writer
+        .lock()
+        .map_err(|_| anyhow!("index writer lock poisoned"))?
+        .commit()?;
     state.reader.reload()?;
     Ok(())
 }
