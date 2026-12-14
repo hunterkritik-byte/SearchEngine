@@ -4,9 +4,6 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ATTEMPTS: u32 = 4;
-const DEFAULT_DOMAIN_DELAY_SECS: i64 = 1;
-const DEFAULT_DOMAIN_BUDGET: i64 = 200;
-const DEFAULT_BUDGET_WINDOW_SECS: i64 = 86_400;
 
 #[derive(Clone, Debug)]
 pub struct DocumentMetadata {
@@ -97,7 +94,12 @@ impl Frontier {
             .execute(
                 "INSERT OR IGNORE INTO crawl_frontier
              (url, origin, state, attempts, available_at, created_at, updated_at)
-             VALUES (?1, ?2, 'queued', 0, ?3, ?3, ?3)",
+             VALUES (?1, ?2, 'queued', 0, ?3, ?3, ?3)
+             ON CONFLICT(url) DO UPDATE SET
+               state='queued', attempts=0, available_at=excluded.available_at,
+               last_error=NULL, updated_at=excluded.updated_at
+             WHERE crawl_frontier.state='failed'
+               AND crawl_frontier.updated_at<=excluded.updated_at-604800",
                 params![url, origin, now],
             )
             .context("enqueue crawl URL")?;
@@ -246,63 +248,54 @@ impl Frontier {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<()> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
         let now = now_seconds();
-        connection.execute(
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
             "UPDATE crawl_frontier SET state='indexed', last_error=NULL, updated_at=?2 WHERE url=?1",
             params![url, now],
         )?;
-        connection
-            .execute(
-                "INSERT INTO document_metadata
+        transaction.execute(
+            "INSERT INTO document_metadata
              (url, origin, content_hash, etag, last_modified, last_crawled_at, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(url) DO UPDATE SET
                origin=excluded.origin, content_hash=excluded.content_hash,
                etag=excluded.etag, last_modified=excluded.last_modified,
                last_crawled_at=excluded.last_crawled_at, last_seen_at=excluded.last_seen_at",
-                params![url, origin, content_hash, etag, last_modified, now],
-            )
-            .context("update indexed document metadata")?;
+            params![url, origin, content_hash, etag, last_modified, now],
+        ).context("update indexed document metadata")?;
+        transaction.commit()?;
         Ok(())
     }
 
     pub fn mark_not_modified(&self, url: &str) -> Result<()> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
         let now = now_seconds();
-        connection.execute(
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
             "UPDATE crawl_frontier SET state='indexed', last_error=NULL, updated_at=?2 WHERE url=?1",
             params![url, now],
         )?;
-        connection.execute(
+        transaction.execute(
             "UPDATE document_metadata SET last_crawled_at=?2, last_seen_at=?2 WHERE url=?1",
             params![url, now],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
     pub fn mark_gone(&self, url: &str, reason: &str) -> Result<()> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
         let now = now_seconds();
-        connection.execute(
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
             "UPDATE crawl_frontier SET state='failed', last_error=?2, updated_at=?3 WHERE url=?1",
             params![url, reason, now],
         )?;
-        connection.execute("DELETE FROM document_metadata WHERE url=?1", [url])?;
+        transaction.execute("DELETE FROM document_metadata WHERE url=?1", [url])?;
+        transaction.commit()?;
         Ok(())
-    }
-
-    pub fn mark_skipped(&self, url: &str, reason: &str) -> Result<()> {
-        self.set_state(url, "failed", Some(reason))
     }
 
     pub fn mark_retryable_failure(
@@ -396,18 +389,6 @@ impl Frontier {
             .optional()?)
     }
 
-    #[cfg(test)]
-    pub fn attempts_for_test(&self, url: &str) -> Result<u32> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
-        Ok(connection.query_row(
-            "SELECT attempts FROM crawl_frontier WHERE url=?1",
-            [url],
-            |row| row.get(0),
-        )?)
-    }
 }
 
 fn now_seconds() -> i64 {
@@ -450,6 +431,7 @@ mod tests {
         }
         {
             let frontier = Frontier::open(&path).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
             assert_eq!(
                 frontier.state_for_test(url).unwrap().as_deref(),
                 Some("queued")
