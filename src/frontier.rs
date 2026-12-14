@@ -255,9 +255,9 @@ impl Frontier {
                 "SELECT DISTINCT origin FROM document_metadata
                  WHERE last_crawled_at<=?1 ORDER BY origin",
             )?;
-            statement
-                .query_map([cutoff], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let rows = statement.query_map([cutoff], |row| row.get::<_, String>(0))?;
+            let collected = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
         };
         let mut scheduled = 0;
         for origin in origins {
