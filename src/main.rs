@@ -208,18 +208,30 @@ fn make_snippet(body: &str, query: &str, max_chars: usize) -> String {
         .filter_map(|term| lower.find(&term.to_lowercase()))
         .min()
         .unwrap_or(0);
-    let mut char_start = body[..start].char_indices().map(|(i, _)| i).last().unwrap_or(0);
+    let mut char_start = body[..start]
+        .char_indices()
+        .map(|(i, _)| i)
+        .last()
+        .unwrap_or(0);
     char_start = char_start.saturating_sub(80);
     while !body.is_char_boundary(char_start) {
         char_start -= 1;
     }
     let tail = &body[char_start..];
-    let mut end = tail.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(tail.len());
+    let mut end = tail
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(tail.len());
     while !tail.is_char_boundary(end) {
         end -= 1;
     }
     let prefix = if char_start > 0 { "…" } else { "" };
-    let suffix = if char_start + end < body.len() { "…" } else { "" };
+    let suffix = if char_start + end < body.len() {
+        "…"
+    } else {
+        ""
+    };
     format!("{prefix}{}{suffix}", tail[..end].trim())
 }
 
