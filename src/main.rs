@@ -604,7 +604,9 @@ async fn crawl_origin_with_client(
         }
         if page.body.trim().is_empty() {
             remove_indexed_document(state, &url_text)?;
-            state.frontier.mark_gone(&url_text, "extracted page body is empty")?;
+            state
+                .frontier
+                .mark_gone(&url_text, "extracted page body is empty")?;
             skipped += 1;
             continue;
         }
