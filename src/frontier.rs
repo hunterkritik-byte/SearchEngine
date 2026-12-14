@@ -64,8 +64,26 @@ impl Frontier {
             )
             .context("initialize crawl frontier schema")?;
 
-        // A process may have stopped after claiming a URL. Re-queue interrupted work.
+        // Migrate rows written by the earlier frontier schema. Legacy indexed
+        // URLs have no content fingerprint yet, so queue them for one full refresh.
         let now = now_seconds();
+        connection.execute(
+            "INSERT OR IGNORE INTO domain_schedule(origin, window_started_at)
+             SELECT DISTINCT origin, ?1 FROM crawl_frontier",
+            [now],
+        ).context("initialize schedules for existing origins")?;
+        connection.execute(
+            "UPDATE crawl_frontier SET state='queued', attempts=0,
+                    available_at=?1, updated_at=?1
+             WHERE state='indexed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM document_metadata
+                   WHERE document_metadata.url=crawl_frontier.url
+               )",
+            [now],
+        ).context("queue legacy documents for metadata migration")?;
+
+        // A process may have stopped after claiming a URL. Re-queue interrupted work.
         connection
             .execute(
                 "UPDATE crawl_frontier SET state='queued', available_at=?1, updated_at=?1
@@ -446,6 +464,43 @@ mod tests {
             .join(format!("search-{name}-{}.sqlite", std::process::id()))
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn open_migrates_legacy_indexed_frontier_rows() {
+        let path = temp_db("frontier-migration");
+        let _ = std::fs::remove_file(&path);
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy.execute_batch(
+                "CREATE TABLE crawl_frontier (
+                    url TEXT PRIMARY KEY NOT NULL,
+                    origin TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('queued','fetching','indexed','failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    available_at INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO crawl_frontier
+                    (url, origin, state, attempts, available_at, created_at, updated_at)
+                VALUES ('https://legacy.test/', 'https://legacy.test', 'indexed', 1, 0, 1, 1);"
+            ).unwrap();
+        }
+        let frontier = Frontier::open(&path).unwrap();
+        assert_eq!(
+            frontier.state_for_test("https://legacy.test/").unwrap().as_deref(),
+            Some("queued")
+        );
+        assert_eq!(
+            frontier.next_pending_seed().unwrap().as_deref(),
+            Some("https://legacy.test/")
+        );
+        drop(frontier);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
     #[test]
