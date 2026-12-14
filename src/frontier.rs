@@ -65,6 +65,17 @@ impl Frontier {
         Ok(changed == 1)
     }
 
+    pub fn next_pending_seed(&self) -> Result<Option<String>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        Ok(connection.query_row(
+            "SELECT url FROM crawl_frontier
+             WHERE state='queued' AND available_at<=?1
+             ORDER BY created_at, url LIMIT 1",
+            [now_seconds()],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
     pub fn claim_next(&self, origin: &str) -> Result<Option<String>> {
         let mut connection = self
             .connection
