@@ -240,15 +240,23 @@ impl Frontier {
         Ok(changed)
     }
 
-    pub fn schedule_due_documents(&self, stale_after_secs: i64, per_origin_limit: usize) -> Result<usize> {
+    pub fn schedule_due_documents(
+        &self,
+        stale_after_secs: i64,
+        per_origin_limit: usize,
+    ) -> Result<usize> {
         let cutoff = now_seconds() - stale_after_secs;
         let origins = {
-            let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
             let mut statement = connection.prepare(
                 "SELECT DISTINCT origin FROM document_metadata
-                 WHERE last_crawled_at<=?1 ORDER BY origin"
+                 WHERE last_crawled_at<=?1 ORDER BY origin",
             )?;
-            statement.query_map([cutoff], |row| row.get::<_, String>(0))?
+            statement
+                .query_map([cutoff], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut scheduled = 0;
@@ -505,10 +513,18 @@ mod tests {
         let origin = "https://refresh.test";
         frontier.enqueue(url, origin).unwrap();
         assert!(frontier.claim_next(origin).unwrap().is_some());
-        frontier.mark_indexed(url, origin, "fingerprint", None, None).unwrap();
-        assert_eq!(frontier.state_for_test(url).unwrap().as_deref(), Some("indexed"));
+        frontier
+            .mark_indexed(url, origin, "fingerprint", None, None)
+            .unwrap();
+        assert_eq!(
+            frontier.state_for_test(url).unwrap().as_deref(),
+            Some("indexed")
+        );
         assert_eq!(frontier.schedule_due_documents(0, 10).unwrap(), 1);
-        assert_eq!(frontier.state_for_test(url).unwrap().as_deref(), Some("queued"));
+        assert_eq!(
+            frontier.state_for_test(url).unwrap().as_deref(),
+            Some("queued")
+        );
         drop(frontier);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}-wal"));
