@@ -42,6 +42,7 @@ struct AppState {
     writer: Arc<Mutex<IndexWriter>>,
     fields: Fields,
     frontier: Arc<Frontier>,
+    crawl_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +107,7 @@ async fn main() -> Result<()> {
         .init();
 
     let state = Arc::new(build_state("./data/index")?);
+    start_frontier_worker(state.clone());
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/search", get(search))
@@ -118,6 +120,48 @@ async fn main() -> Result<()> {
     info!(%address, "SearchEngine API listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn start_frontier_worker(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            let pending = match state.frontier.next_pending_seed() {
+                Ok(value) => value,
+                Err(error) => {
+                    error!(%error, "could not inspect persistent crawl frontier");
+                    sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
+            let Some(seed_text) = pending else {
+                sleep(Duration::from_secs(10)).await;
+                continue;
+            };
+            let _crawl_guard = state.crawl_lock.lock().await;
+            let seed = match canonicalize_url(&seed_text) {
+                Ok(seed) => seed,
+                Err(error) => {
+                    warn!(%error, "discarding invalid URL from persistent frontier");
+                    sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
+            if let Err(error) = validate_seed_url(&seed) {
+                warn!(%error, url = %seed, "discarding unsafe URL from persistent frontier");
+                let _ = state.frontier.mark_skipped(seed.as_str(), &error);
+                continue;
+            }
+            match build_pinned_client(&seed).await {
+                Ok(client) => {
+                    if let Err(error) = crawl_origin_with_client(&state, &client, seed, HARD_MAX_PAGES).await {
+                        error!(%error, "background crawl batch failed");
+                    }
+                }
+                Err(error) => warn!(%error, url = %seed, "could not prepare client for resumed crawl"),
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+    });
 }
 
 fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
@@ -146,6 +190,7 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
         writer: Arc::new(Mutex::new(writer)),
         fields,
         frontier,
+        crawl_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 
@@ -256,6 +301,7 @@ async fn crawl(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CrawlRequest>,
 ) -> Result<Json<CrawlResponse>, ApiError> {
+    let _crawl_guard = state.crawl_lock.lock().await;
     let seed = canonicalize_url(&request.seed_url).map_err(ApiError::bad_request)?;
     validate_seed_url(&seed).map_err(ApiError::bad_request)?;
     let client = build_pinned_client(&seed)
