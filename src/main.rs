@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse},
+    response::{Html as AxumHtml, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
@@ -200,7 +200,7 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
     })
 }
 
-async fn frontend() -> Html<&'static str> {
+async fn frontend() -> AxumHtml<&'static str> {
     Html(include_str!("../web/index.html"))
 }
 
