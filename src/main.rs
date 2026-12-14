@@ -200,7 +200,7 @@ fn make_snippet(body: &str, query: &str, max_chars: usize) -> String {
     if body.is_empty() || max_chars == 0 {
         return String::new();
     }
-    let lower = body.to_lowercase();
+    let lower = body.to_ascii_lowercase();
     let start = query
         .split_whitespace()
         .map(|term| term.trim_matches(|c: char| !c.is_alphanumeric()))
