@@ -130,7 +130,7 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
     };
     let schema = builder.build();
     std::fs::create_dir_all(path.as_ref()).context("create index directory")?;
-    let directory = tantivy::directory::MmapDirectory::open(path)?;
+    let directory = tantivy::directory::MmapDirectory::open(path.as_ref())?;
     let index = Index::open_or_create(directory, schema)?;
     let writer = index.writer(50_000_000)?;
     let reader = index.reader()?;
