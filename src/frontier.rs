@@ -309,6 +309,10 @@ impl Frontier {
         Ok(())
     }
 
+    pub fn mark_skipped(&self, url: &str, reason: &str) -> Result<()> {
+        self.set_state(url, "failed", Some(reason))
+    }
+
     pub fn mark_retryable_failure(
         &self,
         url: &str,
