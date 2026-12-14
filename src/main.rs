@@ -127,6 +127,9 @@ async fn main() -> Result<()> {
 fn start_frontier_worker(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
+            if let Err(error) = state.frontier.schedule_due_documents(86_400, 100) {
+                error!(%error, "could not schedule stale documents for refresh");
+            }
             let pending = match state.frontier.next_pending_seed() {
                 Ok(value) => value,
                 Err(error) => {
