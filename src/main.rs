@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{Html as AxumHtml, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
@@ -11,6 +11,7 @@ use regex::Regex;
 use reqwest::{header, Client};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -109,6 +110,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(build_state("./data/index")?);
     start_frontier_worker(state.clone());
     let app = Router::new()
+        .route("/", get(frontend))
         .route("/health", get(health))
         .route("/v1/search", get(search))
         .route("/v1/crawl", post(crawl))
@@ -125,6 +127,9 @@ async fn main() -> Result<()> {
 fn start_frontier_worker(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
+            if let Err(error) = state.frontier.schedule_due_documents(86_400, 100) {
+                error!(%error, "could not schedule stale documents for refresh");
+            }
             let pending = match state.frontier.next_pending_seed() {
                 Ok(value) => value,
                 Err(error) => {
@@ -196,6 +201,10 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
         frontier,
         crawl_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
+}
+
+async fn frontend() -> AxumHtml<&'static str> {
+    AxumHtml(include_str!("../web/index.html"))
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -460,6 +469,8 @@ async fn crawl_origin_with_client(
     max_pages: usize,
 ) -> Result<(usize, usize)> {
     let origin = seed.origin().ascii_serialization();
+    state.frontier.set_domain_policy(&origin, 1, 200, 86_400)?;
+    state.frontier.enqueue_due(&origin, 86_400, 100)?;
     let robots_url = seed.join("/robots.txt")?;
     let robots_body = match client.get(robots_url).send().await {
         Ok(response) if response.status().is_success() => response.text().await.unwrap_or_default(),
@@ -474,6 +485,9 @@ async fn crawl_origin_with_client(
     let (mut indexed, mut skipped, mut processed) = (0, 0, 0);
 
     while processed < max_pages {
+        if processed > 0 {
+            sleep(Duration::from_secs(1)).await;
+        }
         let Some(url_text) = state.frontier.claim_next(&origin)? else {
             break;
         };
@@ -486,15 +500,44 @@ async fn crawl_origin_with_client(
             skipped += 1;
             continue;
         }
-        if processed > 1 {
-            sleep(Duration::from_secs(1)).await;
+        let previous = state.frontier.document_metadata(&url_text)?;
+        let mut page_request = client.get(url.clone());
+        if let Some(metadata) = &previous {
+            if let Some(etag) = &metadata.etag {
+                page_request = page_request.header(header::IF_NONE_MATCH, etag);
+            }
+            if let Some(last_modified) = &metadata.last_modified {
+                page_request = page_request.header(header::IF_MODIFIED_SINCE, last_modified);
+            }
         }
-
-        let response = match client.get(url.clone()).send().await {
+        let response = match page_request.send().await {
+            Ok(response) if response.status() == StatusCode::NOT_MODIFIED => {
+                state.frontier.mark_not_modified(&url_text)?;
+                continue;
+            }
             Ok(response) if response.status().is_success() => response,
-            Ok(response) if response.status().is_server_error() => {
+            Ok(response)
+                if response.status() == StatusCode::NOT_FOUND
+                    || response.status() == StatusCode::GONE =>
+            {
                 let reason = format!("HTTP {}", response.status());
-                state.frontier.mark_retryable_failure(&url_text, &reason)?;
+                remove_indexed_document(state, &url_text)?;
+                state.frontier.mark_gone(&url_text, &reason)?;
+                skipped += 1;
+                continue;
+            }
+            Ok(response)
+                if response.status().as_u16() == 429 || response.status().is_server_error() =>
+            {
+                let retry_after = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok());
+                let reason = format!("HTTP {}", response.status());
+                state
+                    .frontier
+                    .mark_retryable_failure(&url_text, &reason, retry_after)?;
                 skipped += 1;
                 continue;
             }
@@ -508,7 +551,7 @@ async fn crawl_origin_with_client(
                 warn!(url = %url, %error, "page request failed");
                 state
                     .frontier
-                    .mark_retryable_failure(&url_text, &error.to_string())?;
+                    .mark_retryable_failure(&url_text, &error.to_string(), None)?;
                 skipped += 1;
                 continue;
             }
@@ -526,12 +569,23 @@ async fn crawl_origin_with_client(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
         if !is_html {
+            remove_indexed_document(state, &url_text)?;
             state
                 .frontier
-                .mark_skipped(&url_text, "response is not HTML")?;
+                .mark_gone(&url_text, "response is no longer HTML")?;
             skipped += 1;
             continue;
         }
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let last_modified = response
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let bytes = match bounded_body(response).await {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -543,47 +597,88 @@ async fn crawl_origin_with_client(
         };
         let html = String::from_utf8_lossy(&bytes);
         let page = extract_page(&url, &html);
-        for link in page.links {
+        for link in &page.links {
             if link.origin().ascii_serialization() == origin && robots.allows(link.path()) {
                 state.frontier.enqueue(link.as_str(), &origin)?;
             }
         }
         if page.body.trim().is_empty() {
+            remove_indexed_document(state, &url_text)?;
             state
                 .frontier
-                .mark_skipped(&url_text, "extracted page body is empty")?;
+                .mark_gone(&url_text, "extracted page body is empty")?;
             skipped += 1;
             continue;
         }
-        {
-            let writer = state
+        let content_hash = content_hash(&page);
+        let changed = previous
+            .as_ref()
+            .map_or(true, |metadata| metadata.content_hash != content_hash);
+        if changed {
+            {
+                let writer = state
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow!("index writer lock poisoned"))?;
+                writer.delete_term(Term::from_field_text(state.fields.url, url.as_str()));
+                writer.add_document(doc!(
+                    state.fields.url => url.as_str(),
+                    state.fields.title => page.title,
+                    state.fields.description => page.description,
+                    state.fields.body => page.body
+                ))?;
+            }
+            state
                 .writer
                 .lock()
-                .map_err(|_| anyhow!("index writer lock poisoned"))?;
-            writer.delete_term(Term::from_field_text(state.fields.url, url.as_str()));
-            writer.add_document(doc!(
-                state.fields.url => url.as_str(),
-                state.fields.title => page.title,
-                state.fields.description => page.description,
-                state.fields.body => page.body
-            ))?;
+                .map_err(|_| anyhow!("index writer lock poisoned"))?
+                .commit()?;
+            state.reader.reload()?;
+            indexed += 1;
+        } else {
+            state.frontier.mark_not_modified(&url_text)?;
+            info!(url = %url, "page unchanged; refreshed crawl timestamp");
+            continue;
         }
-        // Commit the index before acknowledging the frontier item. A crash in
-        // between safely causes the URL to be fetched and indexed again.
-        state
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("index writer lock poisoned"))?
-            .commit()?;
-        state.reader.reload()?;
-        state.frontier.mark_indexed(&url_text)?;
-        indexed += 1;
+        state.frontier.mark_indexed(
+            &url_text,
+            &origin,
+            &content_hash,
+            etag.as_deref(),
+            last_modified.as_deref(),
+        )?;
         info!(url = %url, indexed, "page indexed");
     }
 
     Ok((indexed, skipped))
 }
 
+fn content_hash(page: &ExtractedPage) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(page.title.as_bytes());
+    hasher.update([0]);
+    hasher.update(page.description.as_bytes());
+    hasher.update([0]);
+    hasher.update(page.body.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn remove_indexed_document(state: &AppState, url: &str) -> Result<()> {
+    {
+        let writer = state
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("index writer lock poisoned"))?;
+        writer.delete_term(Term::from_field_text(state.fields.url, url));
+    }
+    state
+        .writer
+        .lock()
+        .map_err(|_| anyhow!("index writer lock poisoned"))?
+        .commit()?;
+    state.reader.reload()?;
+    Ok(())
+}
 async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
@@ -779,6 +874,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn content_hash_changes_when_extracted_document_changes() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let first = extract_page(
+            &url,
+            "<html><head><title>First</title></head><body>alpha</body></html>",
+        );
+        let same = extract_page(
+            &url,
+            "<html><head><title>First</title></head><body>alpha</body></html>",
+        );
+        let changed = extract_page(
+            &url,
+            "<html><head><title>Second</title></head><body>beta</body></html>",
+        );
+        assert_eq!(content_hash(&first), content_hash(&same));
+        assert_ne!(content_hash(&first), content_hash(&changed));
+    }
+
+    #[test]
     fn robots_uses_longest_match_and_allow_wins_ties() {
         let rules = RobotsRules::parse(
             "User-agent: *\nDisallow: /private\nAllow: /private/public\n",
@@ -851,6 +965,118 @@ mod tests {
         }
         assert!(!is_non_public_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn document_lifecycle_updates_changed_pages_and_removes_gone_urls() {
+        use axum::{response::IntoResponse, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let version = Arc::new(AtomicUsize::new(0));
+        let handler_version = version.clone();
+        let fixture = Router::new()
+            .route("/robots.txt", get(|| async { "User-agent: *\nAllow: /" }))
+            .route("/", get(move || {
+                let version = handler_version.load(Ordering::SeqCst);
+                async move {
+                    match version {
+                        0 => axum::response::Html("<html><head><title>Version One</title></head><body>oldtoken lifecycle</body></html>").into_response(),
+                        1 => axum::response::Html("<html><head><title>Version Two</title></head><body>newtoken lifecycle</body></html>").into_response(),
+                        _ => (StatusCode::NOT_FOUND, "gone").into_response(),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let path = std::env::temp_dir().join(format!("search-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let state = build_state(&path).unwrap();
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let seed = Url::parse(&format!("http://{address}/")).unwrap();
+        let origin = seed.origin().ascii_serialization();
+
+        assert_eq!(
+            crawl_origin_with_client(&state, &client, seed.clone(), 1)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+        let old = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest {
+                q: "oldtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(old.total_returned, 1);
+
+        version.store(1, Ordering::SeqCst);
+        state.frontier.enqueue_due(&origin, 0, 10).unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            crawl_origin_with_client(&state, &client, seed.clone(), 1)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+        let old = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest {
+                q: "oldtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let new = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest {
+                q: "newtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(old.total_returned, 0);
+        assert_eq!(new.total_returned, 1);
+
+        version.store(2, Ordering::SeqCst);
+        state.frontier.enqueue_due(&origin, 0, 10).unwrap();
+        sleep(Duration::from_secs(1)).await;
+        crawl_origin_with_client(&state, &client, seed, 1)
+            .await
+            .unwrap();
+        let removed = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest {
+                q: "newtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(removed.total_returned, 0);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]

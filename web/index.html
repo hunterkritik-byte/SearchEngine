@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="description" content="Search the independent SearchEngine web index.">
+  <title>SearchEngine — Find what matters</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0b1020;--panel:#111a2d;--line:#26344d;--muted:#9aa9c2;--text:#edf3ff;--accent:#79a9ff;--accent2:#9b8cff}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#1a2a4a 0,transparent 55%),var(--bg);color:var(--text);font:16px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}
+    .shell{width:min(900px,calc(100% - 36px));margin:0 auto;padding:72px 0 48px}.brand{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:14px}.mark{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#081225;font-weight:900;font-size:21px;box-shadow:0 8px 30px #527bca44}.brand-name{font-size:20px;font-weight:750;letter-spacing:-.5px}.tagline{text-align:center;color:var(--muted);margin:0 0 30px}
+    .searchbox{display:flex;gap:10px;padding:8px;border:1px solid #40516e;background:#111a2de8;border-radius:18px;box-shadow:0 18px 55px #0005;transition:border-color .2s}.searchbox:focus-within{border-color:var(--accent)}input{min-width:0;flex:1;background:transparent;border:0;outline:0;color:var(--text);font:inherit;padding:10px 13px}input::placeholder{color:#71819c}button{border:0;border-radius:12px;padding:11px 20px;background:linear-gradient(135deg,#8db7ff,#9e91ff);color:#091225;font-weight:750;font:inherit;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}.hint{text-align:center;color:#72819a;font-size:12px;margin:12px 0 42px}
+    .status{min-height:24px;color:var(--muted);font-size:14px;margin:0 0 12px}.results{display:grid;gap:16px}.result{padding:18px 20px;border:1px solid var(--line);border-radius:15px;background:linear-gradient(145deg,#121d32,#0e1729)}.result-url{color:#85c8a8;font-size:12px;overflow-wrap:anywhere}.result h2{font-size:19px;line-height:1.35;margin:6px 0 7px;font-weight:650}.result h2 a{color:#a9c7ff;text-decoration:none}.result h2 a:hover{text-decoration:underline}.description{color:#c2ccdc;margin:0 0 7px}.snippet{font-size:13px;color:var(--muted);margin:0}.empty{border:1px dashed var(--line);border-radius:15px;padding:30px;text-align:center;color:var(--muted)}.pager{display:flex;align-items:center;justify-content:center;gap:16px;margin:24px 0}.pager span{font-size:13px;color:var(--muted)}footer{text-align:center;color:#65738b;font-size:12px;margin-top:48px}footer a{color:#91aee4;text-decoration:none}
+    @media(max-width:600px){.shell{padding-top:42px}.searchbox{gap:4px}.searchbox button{padding:10px 14px}.result{padding:15px}.result h2{font-size:17px}}
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div class="brand"><div class="mark" aria-hidden="true">S</div><div class="brand-name">SearchEngine</div></div>
+      <p class="tagline">An independent web index. Search the open web.</p>
+    </header>
+    <form id="search-form" class="searchbox" role="search">
+      <input id="query" name="q" type="search" placeholder="Search pages, topics and ideas…" autocomplete="off" maxlength="512" aria-label="Search query" required>
+      <button id="submit" type="submit">Search</button>
+    </form>
+    <p class="hint">Results come from this SearchEngine instance's crawled index.</p>
+    <section aria-live="polite" aria-busy="false">
+      <p id="status" class="status"></p>
+      <div id="results" class="results"></div>
+      <nav id="pager" class="pager" aria-label="Search result pages" hidden>
+        <button id="previous" type="button">Previous</button><span id="page-label"></span><button id="next" type="button">Next</button>
+      </nav>
+    </section>
+    <footer>Powered by the SearchEngine API · <a href="/health">API health</a></footer>
+  </main>
+  <script>
+    (() => {
+      const form=document.getElementById('search-form'), input=document.getElementById('query');
+      const button=document.getElementById('submit'), status=document.getElementById('status');
+      const results=document.getElementById('results'), pager=document.getElementById('pager');
+      const previous=document.getElementById('previous'), next=document.getElementById('next');
+      const pageLabel=document.getElementById('page-label'), pageSize=10;
+      let query='', offset=0, busy=false;
+      function element(tag,className,text){const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node;}
+      function render(items){
+        results.replaceChildren();
+        if(!items.length){results.append(element('div','empty','No matching pages in this index yet. Try another query or crawl a site first.'));return;}
+        for(const item of items){
+          const card=element('article','result');
+          card.append(element('div','result-url',item.url));
+          const heading=element('h2'), link=element('a','',item.title||item.url);
+          link.href=item.url;link.target='_blank';link.rel='noopener noreferrer';heading.append(link);card.append(heading);
+          if(item.description)card.append(element('p','description',item.description));
+          if(item.snippet)card.append(element('p','snippet',item.snippet));
+          results.append(card);
+        }
+      }
+      async function search(nextOffset=0){
+        if(busy||!query.trim())return;
+        busy=true;offset=nextOffset;button.disabled=true;previous.disabled=true;next.disabled=true;
+        status.textContent='Searching the index…';results.replaceChildren();pager.hidden=true;
+        document.querySelector('section[aria-live]').setAttribute('aria-busy','true');
+        try{
+          const params=new URLSearchParams({q:query,limit:String(pageSize),offset:String(offset)});
+          const response=await fetch('/v1/search?'+params.toString(),{headers:{Accept:'application/json'}});
+          const data=await response.json();
+          if(!response.ok)throw new Error(data.error||'Search request failed ('+response.status+').');
+          render(data.results||[]);
+          const count=(data.results||[]).length;
+          status.textContent=count?'Showing '+(offset+1)+'–'+(offset+count)+' results for “'+query+'”.':'No results found for “'+query+'”.';
+          pager.hidden=!(offset>0||count===pageSize);
+          pageLabel.textContent='Page '+(Math.floor(offset/pageSize)+1);
+          previous.disabled=offset===0;next.disabled=count<pageSize;
+          const url=new URL(location.href);url.searchParams.set('q',query);url.searchParams.set('offset',String(offset));history.replaceState({},'',url);
+        }catch(error){status.textContent=error.message;results.replaceChildren(element('div','empty','The search service could not complete this request. Check that the API is running and try again.'));console.error(error);}
+        finally{busy=false;button.disabled=false;document.querySelector('section[aria-live]').setAttribute('aria-busy','false');}
+      }
+      form.addEventListener('submit',event=>{event.preventDefault();query=input.value.trim();offset=0;search(0);});
+      previous.addEventListener('click',()=>search(Math.max(0,offset-pageSize)));
+      next.addEventListener('click',()=>search(offset+pageSize));
+      const params=new URLSearchParams(location.search), initial=params.get('q');
+      if(initial){input.value=initial;query=initial;const initialOffset=Number(params.get('offset')||0);search(Number.isFinite(initialOffset)?Math.max(0,Math.min(10000,initialOffset)):0);}
+      input.focus({preventScroll:true});
+    })();
+  </script>
+</body>
+</html>
