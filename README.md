@@ -17,7 +17,7 @@ This branch contains the first working service implementation:
 - **API:** exposes health, crawl and search endpoints.
 - **Bounds:** caps each crawl at 50 pages and each downloaded HTML body at 2 MiB; does not follow redirects; accepts only HTTP(S) seeds and rejects localhost and non-public IP literals.
 
-This is an early, single-process prototype—not a web-scale search index. The crawler validates DNS answers and pins them into its HTTP client, disables redirects, and is intentionally bound to `127.0.0.1`. Pending URLs survive restarts and resume when the same origin is submitted to `/v1/crawl` again; automatic background scheduling is not yet implemented. Do not expose it directly to the public internet until network egress controls, authentication, abuse protection, multi-worker coordination, and operational limits are implemented and reviewed.
+This is an early, single-process prototype—not a web-scale search index. The crawler validates DNS answers and pins them into its HTTP client, disables redirects, and is intentionally bound to `127.0.0.1`. Pending URLs survive restarts and are automatically picked up by a single-process background worker. The worker serializes crawl batches with API-triggered crawls; distributed worker coordination is not yet implemented. Do not expose it directly to the public internet until network egress controls, authentication, abuse protection, multi-worker coordination, and operational limits are implemented and reviewed.
 
 ## Run locally
 
@@ -65,7 +65,7 @@ Planned next steps:
 
 1. Validate the implementation with CI and integration tests against a local fixture server.
 2. Add safe DNS resolution/pinning and robust URL canonicalization.
-3. Add automatic background scheduling, per-host concurrency/rate-limit coordination and richer crawl lifecycle management.
+3. Add distributed worker coordination, durable per-host rate-limit state and richer crawl lifecycle management.
 4. Add search evaluation datasets and relevance metrics before tuning ranking.
 5. Build the search UI and operational deployment.
 6. Add link/freshness signals and, later, semantic retrieval with citations.
