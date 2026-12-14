@@ -12,7 +12,6 @@ use reqwest::{header, Client};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
@@ -26,6 +25,8 @@ use tantivy::{
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
 };
 use tokio::time::sleep;
+mod frontier;
+use frontier::Frontier;
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -40,6 +41,7 @@ struct AppState {
     reader: IndexReader,
     writer: Arc<Mutex<IndexWriter>>,
     fields: Fields,
+    frontier: Arc<Frontier>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,11 +134,14 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
     let index = Index::open_or_create(directory, schema)?;
     let writer = index.writer(50_000_000)?;
     let reader = index.reader()?;
+    let frontier_path = path.as_ref().with_extension("frontier.sqlite");
+    let frontier = Arc::new(Frontier::open(frontier_path.to_str().context("frontier path is not valid UTF-8")?)?);
     Ok(AppState {
         index,
         reader,
         writer: Arc::new(Mutex::new(writer)),
         fields,
+        frontier,
     })
 }
 
@@ -159,7 +164,7 @@ async fn search(
     let offset = request.offset.unwrap_or(0).min(10_000);
     state.reader.reload().map_err(ApiError::internal)?;
     let searcher = state.reader.searcher();
-    let parser = QueryParser::for_index(
+    let mut parser = QueryParser::for_index(
         &state.index,
         vec![
             state.fields.title,
@@ -263,7 +268,7 @@ async fn crawl(
         seed_url: seed.to_string(),
         indexed,
         skipped,
-        message: "Crawl finished. Same-origin HTML pages permitted by robots.txt were considered."
+        message: "Crawl batch finished. Pending URLs are persisted and will resume when this origin is crawled again."
             .into(),
     }))
 }
@@ -406,41 +411,52 @@ async fn crawl_origin_with_client(
         Ok(response) if response.status().is_success() => response.text().await.unwrap_or_default(),
         Ok(_) => String::new(),
         Err(error) => {
-            warn!(%error, "could not retrieve robots.txt; skipping origin");
+            warn!(%error, "could not retrieve robots.txt; leaving frontier queued");
             return Ok((0, 1));
         }
     };
     let robots = RobotsRules::parse(&robots_body, USER_AGENT);
-    let mut queue = VecDeque::from([seed]);
-    let mut visited = HashSet::new();
-    let (mut indexed, mut skipped) = (0, 0);
+    state.frontier.enqueue(seed.as_str(), &origin)?;
+    let (mut indexed, mut skipped, mut processed) = (0, 0, 0);
 
-    while let Some(url) = queue.pop_front() {
-        if indexed + skipped >= max_pages || !visited.insert(url.to_string()) {
-            continue;
-        }
+    while processed < max_pages {
+        let Some(url_text) = state.frontier.claim_next(&origin)? else {
+            break;
+        };
+        processed += 1;
+        let url = Url::parse(&url_text)?;
         if url.origin().ascii_serialization() != origin || !robots.allows(url.path()) {
+            state.frontier.mark_skipped(&url_text, "disallowed by origin or robots.txt")?;
             skipped += 1;
             continue;
         }
-        if indexed + skipped > 0 {
+        if processed > 1 {
             sleep(Duration::from_secs(1)).await;
         }
 
         let response = match client.get(url.clone()).send().await {
             Ok(response) if response.status().is_success() => response,
+            Ok(response) if response.status().is_server_error() => {
+                let reason = format!("HTTP {}", response.status());
+                state.frontier.mark_retryable_failure(&url_text, &reason)?;
+                skipped += 1;
+                continue;
+            }
             Ok(response) => {
-                warn!(url = %url, status = %response.status(), "page fetch failed");
+                let reason = format!("HTTP {}", response.status());
+                state.frontier.mark_skipped(&url_text, &reason)?;
                 skipped += 1;
                 continue;
             }
             Err(error) => {
                 warn!(url = %url, %error, "page request failed");
+                state.frontier.mark_retryable_failure(&url_text, &error.to_string())?;
                 skipped += 1;
                 continue;
             }
         };
         if response.url().origin().ascii_serialization() != origin {
+            state.frontier.mark_skipped(&url_text, "response origin changed")?;
             skipped += 1;
             continue;
         }
@@ -450,6 +466,7 @@ async fn crawl_origin_with_client(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
         if !is_html {
+            state.frontier.mark_skipped(&url_text, "response is not HTML")?;
             skipped += 1;
             continue;
         }
@@ -457,6 +474,7 @@ async fn crawl_origin_with_client(
             Ok(bytes) => bytes,
             Err(error) => {
                 warn!(url = %url, %error, "page body rejected");
+                state.frontier.mark_skipped(&url_text, &error.to_string())?;
                 skipped += 1;
                 continue;
             }
@@ -464,14 +482,12 @@ async fn crawl_origin_with_client(
         let html = String::from_utf8_lossy(&bytes);
         let page = extract_page(&url, &html);
         for link in page.links {
-            if link.origin().ascii_serialization() == origin
-                && !visited.contains(link.as_str())
-                && robots.allows(link.path())
-            {
-                queue.push_back(link);
+            if link.origin().ascii_serialization() == origin && robots.allows(link.path()) {
+                state.frontier.enqueue(link.as_str(), &origin)?;
             }
         }
         if page.body.trim().is_empty() {
+            state.frontier.mark_skipped(&url_text, "extracted page body is empty")?;
             skipped += 1;
             continue;
         }
@@ -488,16 +504,17 @@ async fn crawl_origin_with_client(
                 state.fields.body => page.body
             ))?;
         }
+        // Commit the index before acknowledging the frontier item. A crash in
+        // between safely causes the URL to be fetched and indexed again.
+        state.writer.lock()
+            .map_err(|_| anyhow!("index writer lock poisoned"))?
+            .commit()?;
+        state.reader.reload()?;
+        state.frontier.mark_indexed(&url_text)?;
         indexed += 1;
         info!(url = %url, indexed, "page indexed");
     }
 
-    state
-        .writer
-        .lock()
-        .map_err(|_| anyhow!("index writer lock poisoned"))?
-        .commit()?;
-    state.reader.reload()?;
     Ok((indexed, skipped))
 }
 
