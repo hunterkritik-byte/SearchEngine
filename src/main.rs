@@ -135,7 +135,11 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
     let writer = index.writer(50_000_000)?;
     let reader = index.reader()?;
     let frontier_path = path.as_ref().with_extension("frontier.sqlite");
-    let frontier = Arc::new(Frontier::open(frontier_path.to_str().context("frontier path is not valid UTF-8")?)?);
+    let frontier = Arc::new(Frontier::open(
+        frontier_path
+            .to_str()
+            .context("frontier path is not valid UTF-8")?,
+    )?);
     Ok(AppState {
         index,
         reader,
@@ -426,7 +430,9 @@ async fn crawl_origin_with_client(
         processed += 1;
         let url = Url::parse(&url_text)?;
         if url.origin().ascii_serialization() != origin || !robots.allows(url.path()) {
-            state.frontier.mark_skipped(&url_text, "disallowed by origin or robots.txt")?;
+            state
+                .frontier
+                .mark_skipped(&url_text, "disallowed by origin or robots.txt")?;
             skipped += 1;
             continue;
         }
@@ -450,13 +456,17 @@ async fn crawl_origin_with_client(
             }
             Err(error) => {
                 warn!(url = %url, %error, "page request failed");
-                state.frontier.mark_retryable_failure(&url_text, &error.to_string())?;
+                state
+                    .frontier
+                    .mark_retryable_failure(&url_text, &error.to_string())?;
                 skipped += 1;
                 continue;
             }
         };
         if response.url().origin().ascii_serialization() != origin {
-            state.frontier.mark_skipped(&url_text, "response origin changed")?;
+            state
+                .frontier
+                .mark_skipped(&url_text, "response origin changed")?;
             skipped += 1;
             continue;
         }
@@ -466,7 +476,9 @@ async fn crawl_origin_with_client(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
         if !is_html {
-            state.frontier.mark_skipped(&url_text, "response is not HTML")?;
+            state
+                .frontier
+                .mark_skipped(&url_text, "response is not HTML")?;
             skipped += 1;
             continue;
         }
@@ -487,7 +499,9 @@ async fn crawl_origin_with_client(
             }
         }
         if page.body.trim().is_empty() {
-            state.frontier.mark_skipped(&url_text, "extracted page body is empty")?;
+            state
+                .frontier
+                .mark_skipped(&url_text, "extracted page body is empty")?;
             skipped += 1;
             continue;
         }
@@ -506,7 +520,9 @@ async fn crawl_origin_with_client(
         }
         // Commit the index before acknowledging the frontier item. A crash in
         // between safely causes the URL to be fetched and indexed again.
-        state.writer.lock()
+        state
+            .writer
+            .lock()
             .map_err(|_| anyhow!("index writer lock poisoned"))?
             .commit()?;
         state.reader.reload()?;
