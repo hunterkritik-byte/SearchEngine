@@ -548,7 +548,7 @@ async fn crawl_origin_with_client(
                 warn!(url = %url, %error, "page request failed");
                 state
                     .frontier
-                    .mark_retryable_failure(&url_text, &error.to_string())?;
+                    .mark_retryable_failure(&url_text, &error.to_string(), None)?;
                 skipped += 1;
                 continue;
             }
@@ -606,13 +606,7 @@ async fn crawl_origin_with_client(
             skipped += 1;
             continue;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(page.title.as_bytes());
-        hasher.update([0]);
-        hasher.update(page.description.as_bytes());
-        hasher.update([0]);
-        hasher.update(page.body.as_bytes());
-        let content_hash = format!("{:x}", hasher.finalize());
+        let content_hash = content_hash(&page);
         let changed = previous
             .as_ref()
             .map_or(true, |metadata| metadata.content_hash != content_hash);
@@ -653,6 +647,16 @@ async fn crawl_origin_with_client(
     }
 
     Ok((indexed, skipped))
+}
+
+fn content_hash(page: &ExtractedPage) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(page.title.as_bytes());
+    hasher.update([0]);
+    hasher.update(page.description.as_bytes());
+    hasher.update([0]);
+    hasher.update(page.body.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 fn remove_indexed_document(state: &AppState, url: &str) -> Result<()> {
@@ -864,6 +868,16 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_hash_changes_when_extracted_document_changes() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let first = extract_page(&url, "<html><head><title>First</title></head><body>alpha</body></html>");
+        let same = extract_page(&url, "<html><head><title>First</title></head><body>alpha</body></html>");
+        let changed = extract_page(&url, "<html><head><title>Second</title></head><body>beta</body></html>");
+        assert_eq!(content_hash(&first), content_hash(&same));
+        assert_ne!(content_hash(&first), content_hash(&changed));
+    }
 
     #[test]
     fn robots_uses_longest_match_and_allow_wins_ties() {
