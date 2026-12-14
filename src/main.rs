@@ -318,7 +318,7 @@ async fn crawl(
         seed_url: seed.to_string(),
         indexed,
         skipped,
-        message: "Crawl batch finished. Pending URLs are persisted and will resume when this origin is crawled again."
+        message: "Crawl batch finished. Pending URLs are persisted and processed by the background frontier worker."
             .into(),
     }))
 }
