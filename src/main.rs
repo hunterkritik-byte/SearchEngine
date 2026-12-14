@@ -955,6 +955,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn document_lifecycle_updates_changed_pages_and_removes_gone_urls() {
+        use axum::{response::IntoResponse, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let version = Arc::new(AtomicUsize::new(0));
+        let handler_version = version.clone();
+        let fixture = Router::new()
+            .route("/robots.txt", get(|| async { "User-agent: *\nAllow: /" }))
+            .route("/", get(move || {
+                let version = handler_version.load(Ordering::SeqCst);
+                async move {
+                    match version {
+                        0 => axum::response::Html("<html><head><title>Version One</title></head><body>oldtoken lifecycle</body></html>").into_response(),
+                        1 => axum::response::Html("<html><head><title>Version Two</title></head><body>newtoken lifecycle</body></html>").into_response(),
+                        _ => (StatusCode::NOT_FOUND, "gone").into_response(),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let path = std::env::temp_dir().join(format!("search-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let state = build_state(&path).unwrap();
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let seed = Url::parse(&format!("http://{address}/")).unwrap();
+        let origin = seed.origin().ascii_serialization();
+
+        assert_eq!(crawl_origin_with_client(&state, &client, seed.clone(), 1).await.unwrap().0, 1);
+        let old = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest { q: "oldtoken".into(), limit: Some(5), offset: Some(0) }),
+        ).await.unwrap().0;
+        assert_eq!(old.total_returned, 1);
+
+        version.store(1, Ordering::SeqCst);
+        state.frontier.enqueue_due(&origin, 0, 10).unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(crawl_origin_with_client(&state, &client, seed.clone(), 1).await.unwrap().0, 1);
+        let old = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest { q: "oldtoken".into(), limit: Some(5), offset: Some(0) }),
+        ).await.unwrap().0;
+        let new = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest { q: "newtoken".into(), limit: Some(5), offset: Some(0) }),
+        ).await.unwrap().0;
+        assert_eq!(old.total_returned, 0);
+        assert_eq!(new.total_returned, 1);
+
+        version.store(2, Ordering::SeqCst);
+        state.frontier.enqueue_due(&origin, 0, 10).unwrap();
+        sleep(Duration::from_secs(1)).await;
+        crawl_origin_with_client(&state, &client, seed, 1).await.unwrap();
+        let removed = search(
+            State(Arc::new(state.clone())),
+            Query(SearchRequest { q: "newtoken".into(), limit: Some(5), offset: Some(0) }),
+        ).await.unwrap().0;
+        assert_eq!(removed.total_returned, 0);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
     async fn fixture_server_crawl_indexes_searchable_content() {
         use axum::{routing::get, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
