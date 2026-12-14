@@ -201,7 +201,7 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
 }
 
 async fn frontend() -> AxumHtml<&'static str> {
-    Html(include_str!("../web/index.html"))
+    AxumHtml(include_str!("../web/index.html"))
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -594,7 +594,7 @@ async fn crawl_origin_with_client(
         };
         let html = String::from_utf8_lossy(&bytes);
         let page = extract_page(&url, &html);
-        for link in page.links {
+        for link in &page.links {
             if link.origin().ascii_serialization() == origin && robots.allows(link.path()) {
                 state.frontier.enqueue(link.as_str(), &origin)?;
             }
