@@ -872,9 +872,18 @@ mod tests {
     #[test]
     fn content_hash_changes_when_extracted_document_changes() {
         let url = Url::parse("https://example.com/").unwrap();
-        let first = extract_page(&url, "<html><head><title>First</title></head><body>alpha</body></html>");
-        let same = extract_page(&url, "<html><head><title>First</title></head><body>alpha</body></html>");
-        let changed = extract_page(&url, "<html><head><title>Second</title></head><body>beta</body></html>");
+        let first = extract_page(
+            &url,
+            "<html><head><title>First</title></head><body>alpha</body></html>",
+        );
+        let same = extract_page(
+            &url,
+            "<html><head><title>First</title></head><body>alpha</body></html>",
+        );
+        let changed = extract_page(
+            &url,
+            "<html><head><title>Second</title></head><body>beta</body></html>",
+        );
         assert_eq!(content_hash(&first), content_hash(&same));
         assert_ne!(content_hash(&first), content_hash(&changed));
     }
@@ -988,36 +997,78 @@ mod tests {
         let seed = Url::parse(&format!("http://{address}/")).unwrap();
         let origin = seed.origin().ascii_serialization();
 
-        assert_eq!(crawl_origin_with_client(&state, &client, seed.clone(), 1).await.unwrap().0, 1);
+        assert_eq!(
+            crawl_origin_with_client(&state, &client, seed.clone(), 1)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
         let old = search(
             State(Arc::new(state.clone())),
-            Query(SearchRequest { q: "oldtoken".into(), limit: Some(5), offset: Some(0) }),
-        ).await.unwrap().0;
+            Query(SearchRequest {
+                q: "oldtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(old.total_returned, 1);
 
         version.store(1, Ordering::SeqCst);
         state.frontier.enqueue_due(&origin, 0, 10).unwrap();
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(crawl_origin_with_client(&state, &client, seed.clone(), 1).await.unwrap().0, 1);
+        assert_eq!(
+            crawl_origin_with_client(&state, &client, seed.clone(), 1)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
         let old = search(
             State(Arc::new(state.clone())),
-            Query(SearchRequest { q: "oldtoken".into(), limit: Some(5), offset: Some(0) }),
-        ).await.unwrap().0;
+            Query(SearchRequest {
+                q: "oldtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
         let new = search(
             State(Arc::new(state.clone())),
-            Query(SearchRequest { q: "newtoken".into(), limit: Some(5), offset: Some(0) }),
-        ).await.unwrap().0;
+            Query(SearchRequest {
+                q: "newtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(old.total_returned, 0);
         assert_eq!(new.total_returned, 1);
 
         version.store(2, Ordering::SeqCst);
         state.frontier.enqueue_due(&origin, 0, 10).unwrap();
         sleep(Duration::from_secs(1)).await;
-        crawl_origin_with_client(&state, &client, seed, 1).await.unwrap();
+        crawl_origin_with_client(&state, &client, seed, 1)
+            .await
+            .unwrap();
         let removed = search(
             State(Arc::new(state.clone())),
-            Query(SearchRequest { q: "newtoken".into(), limit: Some(5), offset: Some(0) }),
-        ).await.unwrap().0;
+            Query(SearchRequest {
+                q: "newtoken".into(),
+                limit: Some(5),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(removed.total_returned, 0);
 
         server.abort();
