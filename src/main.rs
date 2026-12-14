@@ -153,11 +153,15 @@ fn start_frontier_worker(state: Arc<AppState>) {
             }
             match build_pinned_client(&seed).await {
                 Ok(client) => {
-                    if let Err(error) = crawl_origin_with_client(&state, &client, seed, HARD_MAX_PAGES).await {
+                    if let Err(error) =
+                        crawl_origin_with_client(&state, &client, seed, HARD_MAX_PAGES).await
+                    {
                         error!(%error, "background crawl batch failed");
                     }
                 }
-                Err(error) => warn!(%error, url = %seed, "could not prepare client for resumed crawl"),
+                Err(error) => {
+                    warn!(%error, url = %seed, "could not prepare client for resumed crawl")
+                }
             }
             sleep(Duration::from_secs(2)).await;
         }
