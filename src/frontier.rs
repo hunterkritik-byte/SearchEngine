@@ -256,8 +256,7 @@ impl Frontier {
                  WHERE last_crawled_at<=?1 ORDER BY origin",
             )?;
             let rows = statement.query_map([cutoff], |row| row.get::<_, String>(0))?;
-            let collected = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            collected
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut scheduled = 0;
         for origin in origins {
