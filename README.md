@@ -11,7 +11,8 @@ This branch contains the first working service implementation:
 - **Crawler:** fetches a seed origin, follows same-origin links, applies robots.txt allow/disallow rules (including wildcard and end-anchor patterns), and uses a conservative one-request-per-second delay.
 - **Document extraction:** extracts page title, description, body text and links from HTML.
 - **Index:** stores documents in a persistent local Tantivy index.
-- **Ranking:** uses Tantivy's BM25-based full-text retrieval over title, description and body.
+- **Ranking:** uses Tantivy's BM25 retrieval with a 3× title boost and 1.5× description boost.
+- **Result presentation:** generates contextual body snippets and supports bounded offset pagination (`limit` 1–50; `offset` 0–10,000).
 - **API:** exposes health, crawl and search endpoints.
 - **Bounds:** caps each crawl at 50 pages and each downloaded HTML body at 2 MiB; does not follow redirects; accepts only HTTP(S) seeds and rejects localhost and non-public IP literals.
 
@@ -53,7 +54,7 @@ curl --get http://127.0.0.1:3000/v1/search \
   --data-urlencode 'limit=10'
 ```
 
-Search response fields include the URL, title, description and retrieval score. The score is a ranking signal, not a calibrated relevance probability.
+Search response fields include the URL, title, description, contextual snippet and retrieval score. Use `offset` with `limit` for pagination. Body text is stored in the local index to generate snippets. The score is a ranking signal, not a calibrated relevance probability.
 
 ## Development
 

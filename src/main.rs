@@ -68,12 +68,14 @@ struct CrawlResponse {
 struct SearchRequest {
     q: String,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 #[derive(Serialize)]
 struct SearchResponse {
     query: String,
     total_returned: usize,
+    offset: usize,
     results: Vec<SearchResult>,
 }
 
@@ -82,6 +84,7 @@ struct SearchResult {
     url: String,
     title: String,
     description: String,
+    snippet: String,
     score: f32,
 }
 
@@ -121,7 +124,7 @@ fn build_state(path: impl AsRef<Path>) -> Result<AppState> {
         url: builder.add_text_field("url", STRING | STORED),
         title: builder.add_text_field("title", TEXT | STORED),
         description: builder.add_text_field("description", TEXT | STORED),
-        body: builder.add_text_field("body", TEXT),
+        body: builder.add_text_field("body", TEXT | STORED),
     };
     let schema = builder.build();
     std::fs::create_dir_all(path.as_ref()).context("create index directory")?;
@@ -153,6 +156,7 @@ async fn search(
         return Err(ApiError::bad_request("q must contain 1 to 512 characters"));
     }
     let limit = request.limit.unwrap_or(10).clamp(1, 50);
+    let offset = request.offset.unwrap_or(0).min(10_000);
     state.reader.reload().map_err(ApiError::internal)?;
     let searcher = state.reader.searcher();
     let parser = QueryParser::for_index(
@@ -163,11 +167,13 @@ async fn search(
             state.fields.body,
         ],
     );
+    parser.set_field_boost(state.fields.title, 3.0);
+    parser.set_field_boost(state.fields.description, 1.5);
     let parsed = parser
         .parse_query(query_text)
         .map_err(|_| ApiError::bad_request("query could not be parsed"))?;
     let hits = searcher
-        .search(&parsed, &TopDocs::with_limit(limit))
+        .search(&parsed, &TopDocs::with_limit(limit).and_offset(offset))
         .map_err(ApiError::internal)?;
 
     let mut results = Vec::with_capacity(hits.len());
@@ -177,14 +183,56 @@ async fn search(
             url: stored_text(&document, state.fields.url),
             title: stored_text(&document, state.fields.title),
             description: stored_text(&document, state.fields.description),
+            snippet: make_snippet(&stored_text(&document, state.fields.body), query_text, 240),
             score,
         });
     }
     Ok(Json(SearchResponse {
         query: query_text.to_owned(),
         total_returned: results.len(),
+        offset,
         results,
     }))
+}
+
+fn make_snippet(body: &str, query: &str, max_chars: usize) -> String {
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if body.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let lower = body.to_ascii_lowercase();
+    let start = query
+        .split_whitespace()
+        .map(|term| term.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|term| !term.is_empty())
+        .filter_map(|term| lower.find(&term.to_lowercase()))
+        .min()
+        .unwrap_or(0);
+    let mut char_start = body[..start]
+        .char_indices()
+        .map(|(i, _)| i)
+        .last()
+        .unwrap_or(0);
+    char_start = char_start.saturating_sub(80);
+    while !body.is_char_boundary(char_start) {
+        char_start -= 1;
+    }
+    let tail = &body[char_start..];
+    let mut end = tail
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(tail.len());
+    while !tail.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = if char_start > 0 { "…" } else { "" };
+    let suffix = if char_start + end < body.len() {
+        "…"
+    } else {
+        ""
+    };
+    format!("{prefix}{}{suffix}", tail[..end].trim())
 }
 
 fn stored_text(document: &TantivyDocument, field: Field) -> String {
@@ -760,6 +808,7 @@ mod tests {
             Query(SearchRequest {
                 q: "fixturetoken".into(),
                 limit: Some(5),
+                offset: Some(0),
             }),
         )
         .await
@@ -767,6 +816,7 @@ mod tests {
         .0;
         assert_eq!(response.total_returned, 1);
         assert_eq!(response.results[0].title, "Fixture Search");
+        assert!(response.results[0].snippet.contains("fixturetoken"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(path);
