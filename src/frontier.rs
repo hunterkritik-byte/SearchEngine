@@ -248,29 +248,37 @@ impl Frontier {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<()> {
-        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
         let now = now_seconds();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "UPDATE crawl_frontier SET state='indexed', last_error=NULL, updated_at=?2 WHERE url=?1",
             params![url, now],
         )?;
-        transaction.execute(
-            "INSERT INTO document_metadata
+        transaction
+            .execute(
+                "INSERT INTO document_metadata
              (url, origin, content_hash, etag, last_modified, last_crawled_at, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(url) DO UPDATE SET
                origin=excluded.origin, content_hash=excluded.content_hash,
                etag=excluded.etag, last_modified=excluded.last_modified,
                last_crawled_at=excluded.last_crawled_at, last_seen_at=excluded.last_seen_at",
-            params![url, origin, content_hash, etag, last_modified, now],
-        ).context("update indexed document metadata")?;
+                params![url, origin, content_hash, etag, last_modified, now],
+            )
+            .context("update indexed document metadata")?;
         transaction.commit()?;
         Ok(())
     }
 
     pub fn mark_not_modified(&self, url: &str) -> Result<()> {
-        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
         let now = now_seconds();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
@@ -286,7 +294,10 @@ impl Frontier {
     }
 
     pub fn mark_gone(&self, url: &str, reason: &str) -> Result<()> {
-        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("frontier lock poisoned"))?;
         let now = now_seconds();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
@@ -388,7 +399,6 @@ impl Frontier {
             )
             .optional()?)
     }
-
 }
 
 fn now_seconds() -> i64 {
